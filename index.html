@@ -72,6 +72,14 @@ th{font-size:12px;font-weight:600;color:var(--text-secondary);position:sticky;to
 td.r,th.r{text-align:right}
 tr:hover td{background:color-mix(in srgb,var(--surface-2) 60%,transparent)}
 .tw{overflow:auto;max-height:68vh}
+tr.dealHead>td{background:var(--surface-2);border-top:2px solid var(--border);padding:8px 10px;cursor:pointer}
+tr.dealHead:hover>td{background:color-mix(in srgb,var(--accent) 7%,var(--surface-2))}
+.dh{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.dtog{width:14px;color:var(--text-secondary)}.dname{min-width:220px}.dflags{display:flex;gap:6px;flex-wrap:wrap}.dtot{white-space:nowrap}
+.b.ghost{border-color:transparent;background:transparent;padding:0 4px;color:var(--text-muted)}.b.ghost:hover{color:var(--accent)}
+tr.inDeal>td:first-child{padding-left:30px}tr.ctx>td{opacity:.5}
+tr.secHead>td{background:var(--surface-2);font-weight:600;padding:8px 10px;border-top:2px solid var(--border)}
+.tw tr.justEdited>td{background:color-mix(in srgb,var(--accent) 9%,transparent)}
+.tw tr.justEdited>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
 .muted{color:var(--text-muted)}.small{font-size:12px}
 .vguess{color:var(--text-muted);font-style:italic;cursor:pointer;border-bottom:1px dotted var(--border)}
 .vguess:hover{color:var(--accent)}
@@ -83,7 +91,7 @@ tr:hover td{background:color-mix(in srgb,var(--surface-2) 60%,transparent)}
 .xfer.need{color:var(--warn);font-weight:600}
 .cls.transfer{color:var(--text-muted)}
 .status{font-size:11.5px;font-weight:600}
-.status.good{color:var(--good)}.status.warn{color:var(--warn)}.status.crit{color:var(--crit)}
+.status.good{color:var(--good)}.status.muted{color:var(--text-muted)}.status.warn{color:var(--warn)}.status.crit{color:var(--crit)}
 .chartbox{position:relative;height:300px}
 .chartbox.tall{height:380px}
 .drop{border:2px dashed var(--border);border-radius:var(--radius);padding:22px;text-align:center;color:var(--text-secondary);cursor:pointer}
@@ -475,6 +483,7 @@ async function makeLocal() {
 let store = null;
 const S = { accounts: [], txns: [], docs: [], pos: [], settings: {...DEFAULT_SETTINGS} };
 const UI = { tab: location.hash.slice(1) || 'overview', range: LS.get('ledger.range', '12m'), tx: { acct:'', cls:'all', q:'', tag:'', from:'', to:'', link:'' }, txSort: LS.get('ledger.txSort', { key: 'date', dir: 'desc' }), sel: new Set(), hideBank: LS.get('ledger.hideBank', false), docF: { type:'', status:'', q:'', tag:'', chain:'' }, docSort: LS.get('ledger.docSort', { key: 'date', dir: 'desc' }), skipped: new Set(), viewIdx: 0, pendingImport: null, split: LS.get('ledger.split', 'category') };
+UI.docView = LS.get('ledger.docView', 'deals'); UI.dealClosed = new Set(LS.get('ledger.dealClosed', []));
 window.__ledger = { S, UI };   // for the browser console / debugging
 let docsByTxn = {};
 const charts = {};
@@ -714,10 +723,23 @@ $('#tabs').addEventListener('click', e => { const b = e.target.closest('button[d
 window.addEventListener('hashchange', () => { const t = location.hash.slice(1); if (t && t !== UI.tab) go(t); });
 function go(tab) { if (tab === 'pos') { UI.docF.type = 'po'; tab = 'docs'; } if (tab === 'files') tab = 'docs'; if (tab === 'accounts') tab = 'txns'; if (tab === 'timeline') tab = 'overview'; UI.tab = tab; if (location.hash.slice(1) !== tab) location.hash = tab; $$('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab)); render(); }
 function render() {
+  /* Re-rendering rebuilds the page, which would reset the table's scroll box to the top — keep where you were. */
+  const same = UI.renderedTab === UI.tab;
+  const keep = same ? { y: window.scrollY, boxes: $$('#main .tw').map(b => b.scrollTop) } : null;
   Object.values(charts).forEach(c => c.destroy()); for (const k in charts) delete charts[k];
   derive();
   const v = { overview: vOverview, txns: vTxns, docs: vDocs, files: vFiles, settings: vSettings }[UI.tab] || vOverview;
-  v($('#main'));
+  v($('#main')); UI.renderedTab = UI.tab;
+  if (keep) { $$('#main .tw').forEach((b, i) => { if (keep.boxes[i]) b.scrollTop = keep.boxes[i]; }); window.scrollTo(0, keep.y); }
+  else window.scrollTo(0, 0);
+  /* Mark the row you just edited, and bring it into view if it moved (e.g. re-sorted). */
+  const id = UI.lastEdited; if (id) { const tr = $(`#main .tw tr[data-id="${CSS.escape(id)}"]`); if (tr) { tr.classList.add('justEdited'); if (same) keepVisible(tr); } }
+}
+function keepVisible(tr) {
+  const box = tr.closest('.tw'); if (!box) return;
+  const b = box.getBoundingClientRect(), r = tr.getBoundingClientRect(), head = box.querySelector('thead')?.offsetHeight || 0;
+  if (r.top < b.top + head) box.scrollTop -= b.top + head - r.top + 8;
+  else if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom + 8;
 }
 function banner() {
   if (store?.kind === 'local') return `<div class="banner warn"><b>Local mode.</b> Data and files are stored only in this browser. Add your Firebase config in <a href="#settings">Settings</a> to sync to Firestore + Firebase Storage.</div>`;
@@ -1272,6 +1294,7 @@ function vTxns(root) {
   $('#bClear').onclick = () => { UI.sel.clear(); rf(); };
 }
 function editTxn(t) {
+  if (t?.id) UI.lastEdited = t.id;
   const isNew = !t; t = t ? structuredClone(t) : { id: 'm_' + uid(), date: today(), description: '', amount: 0, accountId: S.accounts[0]?.id || '', cls: '', tags: [], manual: true };
   const nSug = isNew ? 0 : suggestionsFor(t).length;
   if (!S.accounts.length) { toast('Add an account first (Settings → Accounts), or import a bank file at the top of Transactions.', 5000); return; }
@@ -1560,6 +1583,77 @@ function filteredAll() {
   const val = x => k === 'date' ? (x.date || (dir < 0 ? '9999' : '0000')) : k === 'type' ? (x.kind === 'po' ? 'Purchase order' : DOC_TYPES[x.rec.type]) : k === 'vendor' ? (x.rec.vendor || x.rec.fileName || '').toLowerCase() : k === 'number' ? (x.rec.number || '').toLowerCase() : k === 'amount' ? x.amount : k === 'status' ? (x.rec.needsReview ? '0' : x.rec.status || '') : k === 'chain' ? chainOf(x.kind, x.rec).missing.length : k === 'tags' ? (x.rec.tags || []).join(',').toLowerCase() : '';
   return all.sort((a, b) => (!!b.rec.needsReview - !!a.rec.needsReview) || (() => { const A = val(a), B = val(b); return (A < B ? -1 : A > B ? 1 : 0) * dir; })() || b.date.localeCompare(a.date));
 }
+/* One row of the Documents table (cls: extra classes, e.g. indented inside a deal). */
+function docRowHTML(r, cls = '') {
+      const d = r.rec; const tx = (d.linkedTxnIds || []).map(id => S.txns.find(t => t.id === id)).filter(Boolean);
+      const txHTML = tx.map(t => `💳 ${fmtDate(t.date)} ${money(t.amount)}`).join('<br>');
+      if (r.kind === 'po') {
+        const q = S.docs.find(x => x.id === d.quoteId); const inv = S.docs.filter(x => x.type === 'invoice' && x.poId === d.id);
+        return `<tr data-id="${d.id}" data-kind="po" class="rowlink ${cls} ${d.needsReview ? 'pending' : ''}"><td><b>Purchase order</b>${d.imported ? '<div class="small muted">uploaded</div>' : ''}</td><td style="white-space:nowrap">${fmtDate(d.date)}</td>
+          <td>${d.needsReview && !d.vendor ? `<span class="muted">${esc(d.fileName || '')}</span>` : esc(d.vendor)}${d.notes ? `<div class="small muted">${esc(d.notes).slice(0, 120)}</div>` : ''}</td><td>${esc(d.number)}</td><td class="r">${money(r.amount)}</td>
+          <td>${d.needsReview ? '<span class="status warn">⚑ needs review</span>' : `<span class="status ${statusCls(d.status)}">${esc(d.status)}</span>`}</td><td>${(d.tags || []).map(g => `<span class="chip">${esc(g)}</span>`).join('')}</td>
+          <td>${chainHTML('po', d)}${inv.length ? `<div class="small muted">${inv.length} invoice${inv.length > 1 ? 's' : ''} · ${money(inv.reduce((s, x) => s + (+x.amount || 0), 0))}</div>` : ''}</td>
+          <td class="racts">${d.file ? '<span class="small muted" title="File attached">📎</span>' : ''}${rowActions('po', d)}</td></tr>`;
+      }
+      const po = d.poId && S.pos.find(p => p.id === d.poId); const pos = S.pos.filter(p => p.quoteId === d.id);
+      return `<tr data-id="${d.id}" data-kind="doc" class="rowlink ${cls} ${d.needsReview ? 'pending' : ''}"><td><b>${DOC_TYPES[d.type]}</b>${d.needsReview ? '<div class="small muted">guessed</div>' : ''}</td><td style="white-space:nowrap">${fmtDate(d.date)}${d.dueDate && d.type !== 'receipt' ? `<div class="small muted">${d.type === 'quote' ? 'valid to' : 'due'} ${fmtDate(d.dueDate)}</div>` : ''}</td>
+        <td>${d.needsReview && !d.vendor ? `<span class="muted">${esc(d.fileName || '')}</span>` : esc(d.vendor)}${d.description ? `<div class="small muted">${esc(d.description).slice(0, 120)}</div>` : ''}</td><td>${esc(d.number || '')}</td>
+        <td class="r">${d.amount === '' || d.amount == null ? '<span class="muted">—</span>' : money(d.amount)}</td><td>${statusHTML(d)}</td><td>${(d.tags || []).map(g => `<span class="chip">${esc(g)}</span>`).join('')}</td>
+        <td>${chainHTML('doc', d)}</td>
+        <td class="racts">${d.file ? '<span class="small muted" title="File attached">📎</span>' : ''}${rowActions('doc', d)}</td></tr>`;
+}
+
+/* ---------- Deals: documents grouped by their links ----------
+   Quote ↔ PO ↔ Invoice, proposals/results/others on a quote, and receipts for a payment that also pays one of them. */
+const STAGE = { quote: 0, proposal: 1, result: 1, other: 1, po: 2, invoice: 3, receipt: 4 };
+function dealGroups() {
+  const par = new Map(), K = (k, id) => k + ':' + id;
+  const find = x => { while (par.get(x) !== x) { par.set(x, par.get(par.get(x))); x = par.get(x); } return x; };
+  const uni = (a, b) => { if (!par.has(a) || !par.has(b)) return; const A = find(a), B = find(b); if (A !== B) par.set(A, B); };
+  S.docs.forEach(d => par.set(K('doc', d.id), K('doc', d.id))); S.pos.forEach(p => par.set(K('po', p.id), K('po', p.id)));
+  S.docs.forEach(d => { if (d.poId) uni(K('doc', d.id), K('po', d.poId)); if (d.quoteId) uni(K('doc', d.id), K('doc', d.quoteId)); });
+  S.pos.forEach(p => { if (p.quoteId) uni(K('po', p.id), K('doc', p.quoteId)); });
+  const payer = new Map();
+  [...S.docs.filter(d => d.type !== 'receipt').map(d => K('doc', d.id)), ...S.pos.map(p => K('po', p.id))].forEach(k => (recOf(...k.split(':'))?.linkedTxnIds || []).forEach(t => payer.has(t) || payer.set(t, k)));
+  S.docs.filter(d => d.type === 'receipt').forEach(d => { const t = (d.linkedTxnIds || []).find(t => payer.has(t)); if (t) uni(K('doc', d.id), payer.get(t)); });
+  const groups = new Map(); for (const k of par.keys()) { const r = find(k); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(k); }
+  return { root: k => find(k), groups };
+}
+const dealItem = k => { const [kind, id] = k.split(':'); const rec = recOf(kind, id); return rec && { kind, rec, type: kind === 'po' ? 'po' : rec.type, date: rec.date || '', amount: kind === 'po' ? poTotals(rec).total : +rec.amount || 0 }; };
+function dealAnchor(items) { return items.find(x => x.type === 'quote') || items.find(x => x.kind === 'po') || items.find(x => x.type === 'invoice') || items[0]; }
+function dealName(a) {
+  const r = a.rec; if (r.dealName) return r.dealName;
+  const d = (r.description || r.notes || '').split(/\n|\. /)[0].trim();
+  return d ? (d.length > 70 ? d.slice(0, 68) + '…' : d) : `${a.kind === 'po' ? 'PO' : DOC_TYPES[r.type]} ${r.number || ''}`.trim();
+}
+function dealRowsHTML(rows) {
+  const G = dealGroups(), shown = new Set(rows.map(r => r.kind + ':' + r.rec.id)), order = [], seen = new Set();
+  rows.forEach(r => { const g = G.root(r.kind + ':' + r.rec.id); if (!seen.has(g)) { seen.add(g); order.push(g); } });   // deals follow the table's sort
+  const deals = order.filter(g => G.groups.get(g).length > 1), singles = order.filter(g => G.groups.get(g).length === 1).map(g => G.groups.get(g)[0]);
+  const sec = (txt, n) => `<tr class="secHead"><td colspan="9">${txt} <span class="muted">(${n})</span></td></tr>`;
+  let h = deals.map(g => {
+    const items = G.groups.get(g).map(dealItem).filter(Boolean).sort((a, b) => (STAGE[a.type] ?? 5) - (STAGE[b.type] ?? 5) || a.date.localeCompare(b.date));
+    const a = dealAnchor(items), id = a.kind + ':' + a.rec.id, open = !UI.dealClosed.has(id);
+    const c = chainOf(a.kind, a.rec), ac = c.ac, pend = items.filter(x => x.rec.needsReview).length, hits = items.filter(x => shown.has(x.kind + ':' + x.rec.id)).length;
+    const vendors = [...new Set(items.map(x => x.rec.vendor).filter(Boolean))];
+    const dates = items.map(x => x.date).filter(Boolean).sort();
+    const tot = ['quote', 'po', 'invoice', 'paid'].filter(k => k in ac.vals).map(k => `<span>${AMT_LBL[k]} <b>${money(ac.vals[k])}</b></span>`).join('<span class="muted"> · </span>');
+    const flags = [pend && `<span class="status warn">⚑ ${pend} need${pend > 1 ? '' : 's'} review</span>`,
+      !c.closed && ac.flagged && `<span class="status warn" title="${esc(ac.msg)}">⚠ totals differ</span>`,
+      !c.closed && c.missing.length && `<span class="status muted">○ no ${c.missing.map(m => ({ quote: 'quote', po: 'PO', invoice: 'invoice', paid: 'payment' }[m] || m)).join(', no ')}</span>`,
+      c.closed && '<span class="status good">✓ closed</span>'].filter(Boolean).join(' ');
+    const head = `<tr class="dealHead" data-deal="${id}"><td colspan="9"><div class="dh"><span class="dtog">${open ? '▾' : '▸'}</span>
+      <span class="dname"><b>${esc(dealName(a))}</b> <button type="button" class="b sm ghost dRen" title="Rename this group">✎</button><br><span class="small muted">${esc(vendors.join(', ') || 'no vendor')} · ${items.length} documents${hits < items.length ? ` (${hits} match)` : ''}${dates.length ? ` · ${fmtDate(dates[0])}${dates.length > 1 && dates.at(-1) !== dates[0] ? ' – ' + fmtDate(dates.at(-1)) : ''}` : ''}</span></span>
+      <span style="flex:1"></span><span class="dtot small">${tot}</span><span class="dflags">${flags}</span></div></td></tr>`;
+    return head + (open ? items.map(x => docRowHTML(x, 'inDeal' + (shown.has(x.kind + ':' + x.rec.id) ? '' : ' ctx'))).join('') : '');
+  }).join('');
+  if (singles.length) {
+    const pend = singles.filter(k => dealItem(k)?.rec.needsReview), rest = singles.filter(k => !pend.includes(k));
+    if (pend.length) h = sec('⚑ Uploaded, waiting for review', pend.length) + pend.map(k => docRowHTML(dealItem(k))).join('') + h;
+    if (rest.length) h += sec('Not linked to other documents', rest.length) + rest.map(k => docRowHTML(dealItem(k))).join('');
+  }
+  return h;
+}
 function vDocs(root) {
   const f = UI.docF; const rows = filteredAll();
   const cnt = t => S.docs.filter(d => d.type === t);
@@ -1592,27 +1686,12 @@ function vDocs(root) {
       <input id="dQ" class="grow" placeholder="Search vendor, number, description, file" value="${esc(f.q)}">
       <button class="b" id="findDups" title="Find files stored more than once">Find duplicates</button>
     </div>
+    <div class="toolbar" style="margin-top:-2px"><div class="seg" id="docView"><button data-v="deals" class="${UI.docView === 'deals' ? 'on' : ''}" title="Linked documents grouped together">Grouped by deal</button><button data-v="all" class="${UI.docView === 'all' ? 'on' : ''}" title="Every document on its own row">All documents</button></div>
+      ${UI.docView === 'deals' ? '<button class="b sm" id="dealsOpen">Expand all</button><button class="b sm" id="dealsClose">Collapse all</button><span class="small muted">Groups follow the column sort; ✎ renames a group.</span>' : ''}</div>
     ${(() => { const on = [f.type && 'type: ' + VIEW_TYPES[f.type], f.status && 'status: ' + f.status, f.tag && 'tag: ' + f.tag, f.chain && (f.chain === 'gaps' ? 'missing links / totals' : 'fully linked'), f.q && `search “${f.q}”`].filter(Boolean); const total = S.docs.length + S.pos.length;
       return on.length ? `<div class="banner" style="display:flex;gap:10px;align-items:center;padding:6px 10px;margin-bottom:8px"><span>🔎 Showing <b>${rows.length} of ${total}</b> — filtered by ${esc(on.join(', '))}</span><span style="flex:1"></span><button class="b sm" id="clrF">Clear filters</button></div>` : `<div class="small muted" style="margin-bottom:6px">${rows.length} items · ${money(rows.reduce((s, r) => s + r.amount, 0))}</div>`; })()}
     <div class="tw"><table><thead><tr>${[['type', 'Type'], ['date', 'Date'], ['vendor', 'Vendor'], ['number', 'No.'], ['amount', 'Amount', 'r'], ['status', 'Status'], ['tags', 'Tags'], ['chain', 'Quote › PO › Invoice › Paid']].map(([k, l, c]) => `<th class="sortable ${c || ''}" data-sort="${k}" ${k === 'chain' ? 'title="Sort by missing links. Dashed orange = not linked yet — click a step to link."' : ''}>${l}${UI.docSort.key === k ? `<span class="arr">${UI.docSort.dir === 'asc' ? '▲' : '▼'}</span>` : ''}</th>`).join('')}<th></th></tr></thead><tbody>
-    ${rows.map(r => {
-      const d = r.rec; const tx = (d.linkedTxnIds || []).map(id => S.txns.find(t => t.id === id)).filter(Boolean);
-      const txHTML = tx.map(t => `💳 ${fmtDate(t.date)} ${money(t.amount)}`).join('<br>');
-      if (r.kind === 'po') {
-        const q = S.docs.find(x => x.id === d.quoteId); const inv = S.docs.filter(x => x.type === 'invoice' && x.poId === d.id);
-        return `<tr data-id="${d.id}" data-kind="po" class="rowlink ${d.needsReview ? 'pending' : ''}"><td><b>Purchase order</b>${d.imported ? '<div class="small muted">uploaded</div>' : ''}</td><td style="white-space:nowrap">${fmtDate(d.date)}</td>
-          <td>${d.needsReview && !d.vendor ? `<span class="muted">${esc(d.fileName || '')}</span>` : esc(d.vendor)}${d.notes ? `<div class="small muted">${esc(d.notes).slice(0, 120)}</div>` : ''}</td><td>${esc(d.number)}</td><td class="r">${money(r.amount)}</td>
-          <td>${d.needsReview ? '<span class="status warn">⚑ needs review</span>' : `<span class="status ${statusCls(d.status)}">${esc(d.status)}</span>`}</td><td>${(d.tags || []).map(g => `<span class="chip">${esc(g)}</span>`).join('')}</td>
-          <td>${chainHTML('po', d)}${inv.length ? `<div class="small muted">${inv.length} invoice${inv.length > 1 ? 's' : ''} · ${money(inv.reduce((s, x) => s + (+x.amount || 0), 0))}</div>` : ''}</td>
-          <td class="racts">${d.file ? '<span class="small muted" title="File attached">📎</span>' : ''}${rowActions('po', d)}</td></tr>`;
-      }
-      const po = d.poId && S.pos.find(p => p.id === d.poId); const pos = S.pos.filter(p => p.quoteId === d.id);
-      return `<tr data-id="${d.id}" data-kind="doc" class="rowlink ${d.needsReview ? 'pending' : ''}"><td><b>${DOC_TYPES[d.type]}</b>${d.needsReview ? '<div class="small muted">guessed</div>' : ''}</td><td style="white-space:nowrap">${fmtDate(d.date)}${d.dueDate && d.type !== 'receipt' ? `<div class="small muted">${d.type === 'quote' ? 'valid to' : 'due'} ${fmtDate(d.dueDate)}</div>` : ''}</td>
-        <td>${d.needsReview && !d.vendor ? `<span class="muted">${esc(d.fileName || '')}</span>` : esc(d.vendor)}${d.description ? `<div class="small muted">${esc(d.description).slice(0, 120)}</div>` : ''}</td><td>${esc(d.number || '')}</td>
-        <td class="r">${money(d.amount)}</td><td>${statusHTML(d)}</td><td>${(d.tags || []).map(g => `<span class="chip">${esc(g)}</span>`).join('')}</td>
-        <td>${chainHTML('doc', d)}</td>
-        <td class="racts">${d.file ? '<span class="small muted" title="File attached">📎</span>' : ''}${rowActions('doc', d)}</td></tr>`;
-    }).join('') || '<tr><td colspan="9" class="muted">Nothing here yet — drop files above.</td></tr>'}
+    ${!rows.length ? '<tr><td colspan="9" class="muted">Nothing here yet — drop files above.</td></tr>' : UI.docView === 'deals' ? dealRowsHTML(rows) : rows.map(r => docRowHTML(r)).join('')}
     </tbody></table></div>
   </div>`;
   const drop = $('#drop'), inp = $('#fileIn');
@@ -1623,6 +1702,10 @@ function vDocs(root) {
   inp.onchange = () => { const fs = [...inp.files]; inp.value = ''; uploadBatch(fs); };
   $('#rvGo')?.addEventListener('click', () => { UI.skipped.clear(); reviewNext(); });
   $('#findDups').onclick = () => duplicateFinder();
+  $$('#docView button', root).forEach(b => b.onclick = () => { UI.docView = b.dataset.v; LS.set('ledger.docView', UI.docView); render(); });
+  const saveClosed = () => LS.set('ledger.dealClosed', [...UI.dealClosed]);
+  $('#dealsOpen')?.addEventListener('click', () => { UI.dealClosed.clear(); saveClosed(); render(); });
+  $('#dealsClose')?.addEventListener('click', () => { $$('tr.dealHead', root).forEach(tr => UI.dealClosed.add(tr.dataset.deal)); saveClosed(); render(); });
   $('#newNoFile').onchange = e => { const t = e.target.value; e.target.value = ''; if (t === 'po') editPO(null, null); else if (t) editDoc(null, null, [], { type: t }); };
   $('#fromQuote').onchange = e => { const q = S.docs.find(d => d.id === e.target.value); if (q) editPO(null, q); };
   const rf = () => render();
@@ -1636,6 +1719,13 @@ function vDocs(root) {
   $('#gapGo')?.addEventListener('click', () => { f.chain = 'gaps'; rf(); });
   let qh; $('#dQ').oninput = e => { clearTimeout(qh); qh = setTimeout(() => { f.q = e.target.value; rf(); setTimeout(() => { const i = $('#dQ'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 300); };
   root.querySelector('tbody').addEventListener('click', e => {
+    const dh = e.target.closest('tr.dealHead');
+    if (dh) {
+      const k = dh.dataset.deal, [kind, id] = k.split(':'), a = recOf(kind, id);
+      if (e.target.closest('.dRen')) { const items = [...dealGroups().groups.values()].find(g => g.includes(k)) || [k]; const cur = dealName(dealAnchor(items.map(dealItem).filter(Boolean)));
+        const v = prompt('Name for this group (leave empty to use the default):', a?.dealName || cur); if (v === null || !a) return; a.dealName = v.trim(); persist(kind === 'po' ? 'pos' : 'docs', a).then(render); return; }
+      UI.dealClosed.has(k) ? UI.dealClosed.delete(k) : UI.dealClosed.add(k); LS.set('ledger.dealClosed', [...UI.dealClosed]); render(); return;
+    }
     const tr = e.target.closest('tr[data-id]'); if (!tr) return;
     const isPO = tr.dataset.kind === 'po'; const r = (isPO ? S.pos : S.docs).find(x => x.id === tr.dataset.id); if (!r) return;
     const act = e.target.closest('[data-act]');
@@ -1824,6 +1914,7 @@ function bindItems(root, onChange) {
 }
 const readItems = root => $$('.items tbody tr', root).map(tr => ({ desc: $('.iDesc', tr).value.trim(), sku: $('.iSku', tr).value.trim(), qty: +$('.iQty', tr).value || 0, price: +$('.iPrice', tr).value || 0 })).filter(i => i.desc || i.price);
 function editDoc(d, file, rest = [], prefill = null) {
+  if (d?.id) UI.lastEdited = d.id;
   const isNew = !d, reviewing = !!d?.needsReview; const g = file ? guessFromName(file.name) : { type: 'quote', number: '' }; if (g.type === 'po') g.type = 'invoice'; if (prefill?.type) g.type = prefill.type;
   d = d ? structuredClone(d) : { id: 'd_' + uid(), type: g.type, number: g.number, vendor: '', date: today(), amount: '', status: DOC_STATUS[g.type][0], tags: [], description: '', items: [], linkedTxnIds: [], createdAt: new Date().toISOString() };
   if (isNew && prefill) { const { type, ...rest2 } = prefill; Object.keys(rest2).forEach(k => { if (rest2[k] !== undefined && rest2[k] !== '' && rest2[k] !== null) d[k] = rest2[k]; }); d.status = DOC_STATUS[d.type][0]; }
@@ -1942,10 +2033,11 @@ function editDoc(d, file, rest = [], prefill = null) {
 
 /* ======================= DOCUMENT EDITOR: navigation + linkage panel ======================= */
 const recOf = (kind, id) => (kind === 'po' ? S.pos : S.docs).find(x => x.id === id);
-function openRecord(kind, id) { const r = recOf(kind, id); if (!r) return toast('Not found'); kind === 'po' ? editPO(r) : editDoc(r); }
+function openRecord(kind, id) { UI.lastEdited = id; const r = recOf(kind, id); if (!r) return toast('Not found'); kind === 'po' ? editPO(r) : editDoc(r); }
 /* Prev / Next follow the Documents list as currently filtered and sorted (or the uploaded files waiting for review). */
 function navNeighbors(kind, id, reviewing) {
-  const L = reviewing ? pendingList() : filteredAll(); const i = L.findIndex(x => x.kind === kind && x.rec.id === id);
+  const onScreen = () => { const trs = UI.tab === 'docs' ? $$('#main .tw tr[data-id][data-kind]') : []; return trs.length ? trs.map(tr => dealItem(tr.dataset.kind + ':' + tr.dataset.id)).filter(Boolean) : null; };   // follow the table as you see it (grouped or not)
+  const L = reviewing ? pendingList() : onScreen() || filteredAll(); const i = L.findIndex(x => x.kind === kind && x.rec.id === id);
   return { i, n: L.length, prev: i > 0 ? L[i - 1] : null, next: i >= 0 && i < L.length - 1 ? L[i + 1] : null };
 }
 /* Adds ‹ Prev · n of N · Next › to the modal header. Edits are autosaved, so moving on keeps them. */
@@ -2188,6 +2280,7 @@ function nextPONumber() {
   return pre + String((n.length ? Math.max(...n) : 0) + 1).padStart(3, '0');
 }
 function editPO(p, quote, file = null, rest = [], prefill = null) {
+  if (p?.id) UI.lastEdited = p.id;
   const isNew = !p, reviewing = !!p?.needsReview;
   if (!p) {
     p = { id: 'po_' + uid(), number: nextPONumber(), date: today(), status: 'draft', vendor: quote?.vendor || '', vendorAddress: '', vendorContact: '', quoteId: quote?.id || '', quoteRef: quote?.number || '', items: structuredClone(quote?.items?.length ? quote.items : quote ? [{ desc: quote.description || `Per quote ${quote.number || ''}`, qty: 1, price: +quote.amount || 0 }] : []), taxRate: +S.settings.taxRate || 0, shipping: 0, terms: S.settings.paymentTerms || 'Net 30', deliveryDate: '', shipTo: S.settings.address || '', notes: '', tags: quote?.tags || [] };
