@@ -101,7 +101,11 @@ tr:hover td{background:color-mix(in srgb,var(--surface-2) 60%,transparent)}
 .mhead{display:flex;align-items:center;padding:14px 18px;border-bottom:1px solid var(--border)}
 .mtitle{font-weight:650;font-size:16px;flex:1}
 .mbody{padding:16px 18px}
-.mfoot{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}
+.mfoot{display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap;margin-top:16px;position:sticky;bottom:-4vh;background:var(--surface-1);padding:10px 0 12px;border-top:1px solid var(--border);z-index:4}
+.saveState{font-size:12px;color:var(--text-muted);white-space:nowrap}.saveState.ok{color:var(--good,#2e7d32)}.saveState.busy{color:var(--text-secondary)}.saveState.warn{color:var(--warn);font-weight:600;white-space:normal}
+.rvbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 10px;margin-bottom:12px;border:1px solid var(--warn);border-radius:8px;background:color-mix(in srgb,var(--warn) 10%,transparent)}
+.docx{background:#fff;color:#222;padding:28px 34px;margin:12px;max-width:820px;width:calc(100% - 24px);box-shadow:0 1px 4px rgba(0,0,0,.2);font:13px/1.5 Calibri,Arial,sans-serif;align-self:flex-start;user-select:text}
+.docx table{border-collapse:collapse;margin:8px 0}.docx td,.docx th{border:1px solid #bbb;padding:3px 6px;vertical-align:top}.docx img{max-width:100%}.docx h1,.docx h2,.docx h3{margin:.6em 0 .3em}.docx p{margin:.3em 0}
 .x{background:none;border:0;font-size:22px;cursor:pointer;color:var(--text-secondary);line-height:1}
 .items td{padding:4px}
 .items input{width:100%}
@@ -471,6 +475,7 @@ async function makeLocal() {
 let store = null;
 const S = { accounts: [], txns: [], docs: [], pos: [], settings: {...DEFAULT_SETTINGS} };
 const UI = { tab: location.hash.slice(1) || 'overview', range: LS.get('ledger.range', '12m'), tx: { acct:'', cls:'all', q:'', tag:'', from:'', to:'', link:'' }, txSort: LS.get('ledger.txSort', { key: 'date', dir: 'desc' }), sel: new Set(), hideBank: LS.get('ledger.hideBank', false), docF: { type:'', status:'', q:'', tag:'', chain:'' }, docSort: LS.get('ledger.docSort', { key: 'date', dir: 'desc' }), skipped: new Set(), viewIdx: 0, pendingImport: null, split: LS.get('ledger.split', 'category') };
+window.__ledger = { S, UI };   // for the browser console / debugging
 let docsByTxn = {};
 const charts = {};
 
@@ -536,6 +541,7 @@ function burn() {
 
 /* ---------------- modal ---------------- */
 function modal(title, html, { wide } = {}) {
+  leaveForm();
   const m = $('#modal'); $('.mbox', m).className = 'mbox' + (wide ? ' wide' : '');
   $('.mtitle', m).textContent = title; $$('.mnav', m).forEach(x => x.remove()); UI.navGo = null;
   const old = $('.mbody', m), nb = old.cloneNode(false); old.replaceWith(nb); // fresh element: no listeners left over from the previous form
@@ -582,12 +588,82 @@ async function renderPdf(el, data) {
   if (pdf.numPages > 30) el.insertAdjacentHTML('beforeend', `<div class="muted small" style="text-align:center;padding:10px">Showing 30 of ${pdf.numPages} pages — use Open ↗ for the rest.</div>`);
   return text;
 }
+/* Word (.docx) preview via mammoth.js — converts the document to HTML (text, headings, lists, tables, images). */
+let mammothP = null;
+function loadMammoth() {
+  if (window.mammoth) return Promise.resolve(window.mammoth);
+  const tryLoad = src => new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = src; sc.onload = () => window.mammoth ? res(window.mammoth) : rej(new Error('mammoth missing')); sc.onerror = () => { sc.remove(); rej(new Error('could not load ' + src)); }; document.head.appendChild(sc); });
+  return mammothP ||= tryLoad('https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js').catch(() => tryLoad('https://cdn.jsdelivr.net/npm/mammoth@1.13.0/mammoth.browser.min.js')).catch(e => { mammothP = null; throw e; });
+}
+async function renderDocx(el, src, url) {
+  const lib = await loadMammoth();
+  let buf;
+  if (src instanceof File) buf = await src.arrayBuffer();
+  else { const r = await fetch(url); if (!r.ok) throw new Error('download failed (' + r.status + ')'); buf = await r.arrayBuffer(); }
+  const out = await lib.convertToHtml({ arrayBuffer: buf });
+  if (!el.isConnected) return '';
+  el.style.alignItems = 'flex-start';
+  el.innerHTML = `<div class="docx">${out.value || '<p style="color:#888">This document has no text.</p>'}</div>`;
+  $$('.docx a[href]', el).forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
+  $$('.docx script, .docx iframe, .docx object', el).forEach(x => x.remove());
+  if (out.messages?.length) DBG.info('docx preview notes: ' + out.messages.slice(0, 5).map(m => m.message).join(' | '));
+  return $('.docx', el).innerText.trim();
+}
 async function copyText(text) {
   try { await navigator.clipboard.writeText(text); }
   catch { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
   toast(`Copied ${text.length.toLocaleString()} characters`);
 }
-function closeModal() { $('#modal').hidden = true; $('#modal .mbody').innerHTML = ''; if (previewBlobUrl) { URL.revokeObjectURL(previewBlobUrl); previewBlobUrl = null; } }
+/* ---------- Autosave & leave guard ----------
+   Existing records save themselves as you type (UI.form.flush writes anything pending).
+   New, not-yet-saved forms ask before they're closed with changes (UI.form.guard). */
+function leaveForm() { const f = UI.form; UI.form = null; if (f?.flush) { const p = f.flush(); if (f.pendingRender) p.then(() => render()); } }
+function autoSaver(body, prepare, { delay = 900, onSaved } = {}) {
+  let timer = null, pending = false, chain = Promise.resolve(), anyChange = false;
+  const st = document.createElement('span'); st.className = 'saveState'; st.textContent = '✓ Changes save automatically';
+  const foot = $('.mfoot', body); foot?.insertBefore(st, foot.querySelector('span[style*="flex:1"]') || foot.firstChild);
+  const stamp = () => new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const flush = () => {
+    clearTimeout(timer); timer = null; if (!pending) return chain; pending = false;
+    let commit; try { commit = prepare(); } catch (e) { DBG.err('autosave: reading the form failed', e); return chain; }   // read the form now, synchronously
+    st.className = 'saveState busy'; st.textContent = 'Saving…';
+    chain = chain.then(() => commit()).then(r => {
+      if (r && r.warn) { st.className = 'saveState warn'; st.textContent = '⚠ ' + r.warn; }
+      else { st.className = 'saveState ok'; st.textContent = `✓ Saved ${stamp()}`; }
+      onSaved?.(r);
+    }).catch(e => { st.className = 'saveState warn'; st.textContent = '⚠ Not saved — ' + (e.code || e.message); DBG.err('autosave failed', e); toast('Autosave failed: ' + (e.code || e.message), 6000); });
+    return chain;
+  };
+  const kick = now => { pending = true; anyChange = true; st.className = 'saveState busy'; st.textContent = 'Unsaved changes…'; clearTimeout(timer); timer = setTimeout(flush, now ? 0 : delay); };
+  const skip = e => e.target.closest('.linkage, .splitR, [data-noauto]') || e.target.type === 'file';
+  body.addEventListener('input', e => { if (!skip(e)) kick(false); });
+  body.addEventListener('change', e => { if (!skip(e)) kick(true); });
+  const api = { flush, kick, get busy() { return pending || !!timer; }, get changed() { return anyChange; } };
+  UI.form = { flush, pendingRender: true, busy: () => api.busy };
+  return api;
+}
+/* For forms that create something new: closing with changes asks first. */
+function guardNew(body, saveBtnSel) {
+  let dirty = false;
+  const mark = e => { if (!e.target.closest('.linkage, .splitR')) dirty = true; };
+  body.addEventListener('input', mark); body.addEventListener('change', mark);
+  UI.form = { guard: () => dirty, save: () => $(saveBtnSel, body)?.click(), clean: () => { dirty = false; } };
+}
+function requestClose() {
+  const f = UI.form;
+  if (f?.guard?.()) {
+    const foot = $('#modal .mfoot'); if (!foot || $('#leaveBar')) return;
+    foot.insertAdjacentHTML('beforebegin', `<div class="banner warn" id="leaveBar" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px"><b>You have unsaved changes.</b><span style="flex:1"></span><button class="b pri" id="lvSave" type="button">Save</button><button class="b danger" id="lvDiscard" type="button">Discard</button><button class="b" id="lvStay" type="button">Keep editing</button></div>`);
+    const bar = $('#leaveBar'); bar.scrollIntoView({ block: 'nearest' });
+    $('#lvSave').onclick = () => { bar.remove(); f.save(); };
+    $('#lvDiscard').onclick = () => { UI.form = null; closeModal(); };
+    $('#lvStay').onclick = () => bar.remove();
+    return;
+  }
+  closeModal();
+}
+window.addEventListener('beforeunload', e => { const f = UI.form; if (f && (f.guard?.() || f.busy?.())) { e.preventDefault(); e.returnValue = ''; } });
+function closeModal() { leaveForm(); $('#modal').hidden = true; $('#modal .mbody').innerHTML = ''; if (previewBlobUrl) { URL.revokeObjectURL(previewBlobUrl); previewBlobUrl = null; } }
 async function fillPreview(right, src) {
   const name = src instanceof File ? src.name : (src.fileName || '');
   let url, type;
@@ -606,6 +682,13 @@ async function fillPreview(right, src) {
     try { const txt = await renderPdf(pv, src instanceof File ? await src.arrayBuffer() : url); if (cb && txt) { cb.hidden = false; cb.onclick = () => copyText(txt); } }
     catch (e) { DBG.warn('preview: pdf.js render failed, using browser viewer', e); if (pv.isConnected) { pv.style.display = ''; pv.innerHTML = `<iframe src="${esc(url)}#view=FitH"></iframe>`; } }
   }
+  else if (/\.docx$/.test(nm) || type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+    pv.innerHTML = '<span class="muted">Rendering Word document…</span>';
+    const cb = $('[data-pvcopy]', right); if (cb) cb.hidden = true;
+    try { const txt = await renderDocx(pv, src, url); if (cb && txt) { cb.hidden = false; cb.title = 'Copy all text in this document'; cb.onclick = () => copyText(txt); } }
+    catch (e) { DBG.warn('preview: docx render failed', e); if (pv.isConnected) { pv.innerHTML = `<div style="text-align:center;padding:20px"><div class="muted" style="margin-bottom:8px">Couldn't preview this Word document (${esc(e.message)}).${src instanceof File ? '' : '<br>If this keeps happening for stored files, the storage bucket may need CORS enabled.'}</div><button class="b" type="button" data-pvopen2>Open file</button></div>`; $('[data-pvopen2]', pv).onclick = () => window.open(url, '_blank'); } }
+  }
+  else if (/\.doc$/.test(nm)) pv.innerHTML = `<div style="text-align:center;padding:20px"><div class="muted" style="margin-bottom:8px">Old-style Word files (.doc) can't be previewed — save it as .docx or PDF to see it here.</div><button class="b" type="button" data-pvopen2>Open file</button></div>`, $('[data-pvopen2]', pv).onclick = () => window.open(url, '_blank');
   else if (type.startsWith('text/') || /\.(txt|csv)$/.test(nm)) pv.innerHTML = `<iframe src="${esc(url)}"></iframe>`;
   else pv.innerHTML = `<div style="text-align:center;padding:20px"><div class="muted" style="margin-bottom:8px">No inline preview for this file type (${esc(nm.split('.').pop())}).</div><button class="b" type="button" data-pvopen2>Open file</button></div>`, $('[data-pvopen2]', pv).onclick = () => window.open(url, '_blank');
 }
@@ -623,8 +706,8 @@ async function attachPreview(body, src) {
 }
 ['dragover', 'drop'].forEach(ev => $('#modal').addEventListener(ev, e => { if (e.dataTransfer?.types?.includes('Files') && !e.target.closest('.lkCol[data-step], .drop')) e.preventDefault(); }));
 document.addEventListener('click', e => { const a = e.target.closest('[data-dupid]'); if (a) { e.preventDefault(); showRecord(a.dataset.dupk, a.dataset.dupid); } });
-$('#modal').addEventListener('click', e => { if (e.target.id === 'modal' || e.target.closest('[data-close]')) closeModal(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal' || e.target.closest('[data-close]')) requestClose(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) requestClose(); });
 
 /* ---------------- tabs ---------------- */
 $('#tabs').addEventListener('click', e => { const b = e.target.closest('button[data-tab]'); if (b) go(b.dataset.tab); });
@@ -1197,7 +1280,7 @@ function editTxn(t) {
       <label>Date<input type="date" id="tDate" value="${t.date}" ${t.manual ? '' : 'disabled'}></label>
       <label>Account<select id="tAcct" ${t.manual ? '' : 'disabled'}>${S.accounts.map(a => `<option value="${a.id}" ${a.id === t.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
       <label>Amount (− = money out)<input type="number" step="0.01" id="tAmt" value="${t.amount}" ${t.manual ? '' : 'disabled'}></label>
-      <label>Type<select id="tCls">${Object.entries(CLASSES).map(([v, l]) => `<option value="${v}" ${(t.cls || '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>${t.cls === 'transfer' ? transferBadge(t).replace('class="xfer', 'id="tXfer" class="xfer') : ''}</label>
+      <label>Type<select id="tCls" data-noauto>${Object.entries(CLASSES).map(([v, l]) => `<option value="${v}" ${(t.cls || '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>${t.cls === 'transfer' ? transferBadge(t).replace('class="xfer', 'id="tXfer" class="xfer') : ''}</label>
       <label class="full">Description<input id="tDesc" value="${esc(t.description)}" ${t.manual ? '' : 'disabled'}></label>
       <label>Vendor<input id="tVen" value="${esc(t.vendor || '')}" list="tVenList" placeholder="${esc(guessVendor(t) || 'e.g. Thermo Fisher')}">${!t.vendor && guessVendor(t) ? `<span class="small muted">Guess: <b>${esc(guessVendor(t))}</b> <button class="b sm" type="button" id="tVenUse">Use</button> — or type another</span>` : ''}</label>
       <label>Category<input id="tCat" value="${esc(t.category || '')}" list="catList" placeholder="e.g. Lab supplies"></label>
@@ -1207,19 +1290,36 @@ function editTxn(t) {
     </div>
     <datalist id="catList">${[...new Set(S.txns.map(x => x.category).filter(Boolean))].map(c => `<option value="${esc(c)}">`).join('')}</datalist>
     <datalist id="tVenList">${knownVendors().sort().map(v => `<option value="${esc(v)}">`).join('')}</datalist>
-    <div class="mfoot">${!isNew && t.manual ? '<button class="b danger" id="tDel">Delete</button>' : ''}<span style="flex:1"></span><button class="b" data-close>Cancel</button><button class="b pri" id="tSave">Save</button></div>`);
+    <div class="mfoot">${!isNew && t.manual ? '<button class="b danger" id="tDel">Delete</button>' : ''}<span style="flex:1"></span>${isNew ? '<button class="b" data-close>Cancel</button><button class="b pri" id="tSave">Save</button>' : '<button class="b pri" data-close>Close</button>'}</div>`);
   $('#tVenUse', body)?.addEventListener('click', () => { $('#tVen', body).value = guessVendor(t); });
   $('#tXfer', body)?.addEventListener('click', e => { e.preventDefault(); transferDialog(S.txns.find(x => x.id === t.id)); });
-  $('#tDel', body)?.addEventListener('click', async () => { if (!confirm('Delete this manual transaction?')) return; { const o = t.transferPairId && S.txns.find(x => x.id === t.transferPairId); if (o) { o.transferPairId = ''; await persist('txns', o); } } await store.del('txns', t.id); S.txns = S.txns.filter(x => x.id !== t.id); for (const [n, arr] of [['docs', S.docs], ['pos', S.pos]]) for (const r of arr.filter(r => (r.linkedTxnIds || []).includes(t.id))) { r.linkedTxnIds = r.linkedTxnIds.filter(id => id !== t.id); await persist(n, r); } closeModal(); render(); });
-  $('#tSave', body).onclick = async () => {
-    const newCls = $('#tCls', body).value; const wasCls = (S.txns.find(x => x.id === t.id) || {}).cls || '';
-    if (wasCls === 'transfer' && newCls !== 'transfer') { const live = S.txns.find(x => x.id === t.id); await clearTransferPair(live); t.transferPairId = ''; t.transferAcct = ''; }
-    Object.assign(t, { cls: newCls, category: $('#tCat', body).value.trim(), vendor: $('#tVen', body).value.trim(), tags: parseTags($('#tTags', body).value), notes: $('#tNotes', body).value.trim() });
-    if (t.manual) Object.assign(t, { date: $('#tDate', body).value, accountId: $('#tAcct', body).value, amount: +$('#tAmt', body).value || 0, description: $('#tDesc', body).value.trim() });
-    await persist('txns', t);
-    if (newCls === 'transfer' && wasCls !== 'transfer') { transferDialog(S.txns.find(x => x.id === t.id)); return; }
-    closeModal(); toast('Saved'); render();
+  $('#tDel', body)?.addEventListener('click', async () => { if (!confirm('Delete this manual transaction?')) return; UI.form = null; { const o = t.transferPairId && S.txns.find(x => x.id === t.transferPairId); if (o) { o.transferPairId = ''; await persist('txns', o); } } await store.del('txns', t.id); S.txns = S.txns.filter(x => x.id !== t.id); for (const [n, arr] of [['docs', S.docs], ['pos', S.pos]]) for (const r of arr.filter(r => (r.linkedTxnIds || []).includes(t.id))) { r.linkedTxnIds = r.linkedTxnIds.filter(id => id !== t.id); await persist(n, r); } closeModal(); render(); });
+  const readTx = () => ({ cls: $('#tCls', body).value, category: $('#tCat', body).value.trim(), vendor: $('#tVen', body).value.trim(), tags: parseTags($('#tTags', body).value), notes: $('#tNotes', body).value.trim(), ...(t.manual ? { date: $('#tDate', body).value, accountId: $('#tAcct', body).value, amount: +$('#tAmt', body).value || 0, description: $('#tDesc', body).value.trim() } : {}) });
+  /* Keep what other dialogs changed meanwhile (transfer pairing), then write the form values. */
+  const commitTx = async vals => {
+    const live = S.txns.find(x => x.id === t.id);
+    if (!isNew && !live) return { warn: 'this transaction no longer exists' };
+    if (live) for (const k of ['transferPairId', 'transferAcct', 'notInStatement', 'keepDespiteStatement']) { if (live[k] !== undefined) t[k] = live[k]; else delete t[k]; }
+    const wasCls = live?.cls || '';
+    if (wasCls === 'transfer' && vals.cls !== 'transfer') { await clearTransferPair(live); t.transferPairId = ''; t.transferAcct = ''; }
+    Object.assign(t, vals); await persist('txns', t); return null;
   };
+  if (isNew) {
+    guardNew(body, '#tSave');
+    $('#tSave', body).onclick = async () => {
+      const vals = readTx(); await commitTx(vals); UI.form = null;
+      if (vals.cls === 'transfer') { transferDialog(S.txns.find(x => x.id === t.id)); return; }
+      closeModal(); toast('Saved'); render();
+    };
+  } else {
+    const as = autoSaver(body, () => { const vals = readTx(); vals.cls = (S.txns.find(x => x.id === t.id) || t).cls || ''; return () => commitTx(vals); });   // type is saved by its own handler
+    $('#tCls', body).onchange = async e => {
+      const v = e.target.value; await as.flush();
+      const live = S.txns.find(x => x.id === t.id);
+      if (v === 'transfer') { UI.form = null; t.cls = 'transfer'; transferDialog(live); return; }
+      await commitTx({ ...readTx(), cls: v }); render(); editTxn(S.txns.find(x => x.id === t.id));
+    };
+  }
   $('#tLinks', body)?.addEventListener('click', () => linkPicker(S.txns.find(x => x.id === t.id) || t, () => editTxn(S.txns.find(x => x.id === t.id))));
 }
 async function persist(n, o) {
@@ -1672,12 +1772,23 @@ function reviewNext() {
   if (next) { next.kind === 'po' ? editPO(next.rec) : editDoc(next.rec); return; }
   closeModal(); render();
   const n = pendingList().length;
-  toast(n ? `${n} file${n > 1 ? 's' : ''} still need review — highlighted on the Documents tab` : 'All uploaded files reviewed ✓', 4000);
+  toast(n ? `${n} file${n > 1 ? 's still need' : ' still needs'} review — highlighted on the Documents tab` : 'All uploaded files reviewed ✓', 4000);
 }
-function reviewTitle(rec) { const L = pendingList(); const i = L.findIndex(x => x.rec.id === rec.id); return `Review ${i + 1} of ${L.length}${rec.fileName ? ' — ' + rec.fileName : ''}`; }
-function reviewFooter(body, delId, saveId) {
-  const left = pendingList().filter(x => !UI.skipped.has(x.rec.id)).length - 1;
-  $('.mfoot', body).innerHTML = `<button class="b danger" id="${delId}">Delete file</button><span style="flex:1"></span><button class="b" id="rvSkip" title="Leave it highlighted and go to the next file">Skip for now</button><button class="b" data-close title="Everything not yet reviewed stays highlighted">Stop reviewing</button><button class="b pri" id="${saveId}">${left > 0 ? `Save &amp; next (${left} left)` : 'Save'}</button>`;
+/* Reviewing an upload = the normal editor + this bar. Edits autosave; "Done" clears the needs-review flag. */
+function reviewPos(id) { const L = pendingList(); return { i: L.findIndex(x => x.rec.id === id), n: L.length, left: L.filter(x => !UI.skipped.has(x.rec.id) && x.rec.id !== id).length }; }
+const doneLabel = id => { const p = reviewPos(id); return `✓ Done${p.left ? ` — next file (${p.left} left)` : ''}`; };
+function reviewBarHTML(r) { const p = reviewPos(r.id); return `<div class="rvbar"><span>⚑ <b>Reviewing uploaded file ${p.i + 1} of ${p.n}</b> — check the type, fill in the details and link it. Edits save as you go.</span><span style="flex:1"></span><button class="b sm rvSkip" type="button" title="Leave it highlighted and go to the next file">Skip for now</button><button class="b sm" data-close type="button" title="Everything not yet done stays highlighted">Stop reviewing</button><button class="b sm pri rvDone" type="button">${doneLabel(r.id)}</button></div>`; }
+function reviewFootHTML(r) { return `<button class="b rvSkip" type="button" title="Leave it highlighted and go to the next file">Skip for now</button><button class="b" data-close type="button" title="Everything not yet done stays highlighted">Stop reviewing</button><button class="b pri rvDone" type="button">${doneLabel(r.id)}</button>`; }
+function bindReview(body, kind, id, as) {
+  $$('.rvSkip', body).forEach(b => b.onclick = async () => { await as.flush(); UI.skipped.add(id); reviewNext(); });
+  $$('.rvDone', body).forEach(b => b.onclick = async () => {
+    await as.flush(); const r = recOf(kind, id); if (!r) return reviewNext();
+    const w = $('.saveState.warn', body); if (w) { toast(w.textContent.replace(/^⚠\s*/, '') + ' — fix it before marking this done', 5000); return; }
+    if (kind === 'po' && !r.number) { toast('Enter the PO number first'); $('#pN', body)?.focus(); return; }
+    delete r.needsReview; if (!r.date) r.date = today();
+    try { await persist(kind === 'po' ? 'pos' : 'docs', r); } catch (e) { r.needsReview = true; toast('Save failed: ' + (e.code || e.message), 6000); return; }
+    toast('✓ ' + (kind === 'po' ? 'Purchase order' : DOC_TYPES[r.type]) + ' reviewed'); reviewNext();
+  });
 }
 /* Switch a pending (already uploaded) record between document and PO, keeping its file. */
 async function convertDocToPO(d, pre) {
@@ -1717,10 +1828,12 @@ function editDoc(d, file, rest = [], prefill = null) {
   d = d ? structuredClone(d) : { id: 'd_' + uid(), type: g.type, number: g.number, vendor: '', date: today(), amount: '', status: DOC_STATUS[g.type][0], tags: [], description: '', items: [], linkedTxnIds: [], createdAt: new Date().toISOString() };
   if (isNew && prefill) { const { type, ...rest2 } = prefill; Object.keys(rest2).forEach(k => { if (rest2[k] !== undefined && rest2[k] !== '' && rest2[k] !== null) d[k] = rest2[k]; }); d.status = DOC_STATUS[d.type][0]; }
   const vendors = [...new Set([...S.docs.map(x => x.vendor), ...S.pos.map(p => p.vendor)].filter(Boolean))];
-  const body = modal(reviewing ? reviewTitle(d) : (isNew ? 'New document' : `${DOC_TYPES[d.type]} ${d.number || ''}`.trim()) + (file ? ` — ${file.name}` : '') + (rest.length ? ` (${rest.length} more queued)` : ''), `
+  const titleOf = () => isNew ? 'New document' + (file ? ` — ${file.name}` : '') + (rest.length ? ` (${rest.length} more queued)` : '') : `${DOC_TYPES[$('#dT', body)?.value || d.type] || 'Document'} ${$('#dN', body)?.value || d.number || ''}`.trim();
+  const body = modal(isNew ? titleOf() : `${DOC_TYPES[d.type]} ${d.number || ''}`.trim(), `
+    ${reviewing ? reviewBarHTML(d) : ''}
     ${isNew ? '<div class="small muted" style="margin-bottom:10px">Save first, then link it to quotes, POs, invoices and payments.</div>' : '<div class="linkage" id="lkPanel"></div>'}
     <div class="form">
-      <label>Type<select id="dT">${Object.entries(DOC_TYPES).map(([v, l]) => `<option value="${v}" ${d.type === v ? 'selected' : ''}>${l}</option>`).join('')}${isNew || reviewing ? '<option value="po">Purchase order →</option>' : ''}</select></label>
+      <label>Type<select id="dT" data-noauto>${Object.entries(DOC_TYPES).map(([v, l]) => `<option value="${v}" ${d.type === v ? 'selected' : ''}>${l}</option>`).join('')}${isNew || reviewing ? '<option value="po">Purchase order →</option>' : ''}</select></label>
       <label>Vendor<input id="dV" value="${esc(d.vendor)}" list="vendList"></label>
       <label>Number<input id="dN" value="${esc(d.number || '')}"></label>
       <label>Date<input type="date" id="dD" value="${d.date || ''}"></label>
@@ -1733,11 +1846,8 @@ function editDoc(d, file, rest = [], prefill = null) {
       <label class="full">${file || d.file ? 'File' : 'Attach file (optional)'}${d.file ? `<div class="small">${esc(d.fileName)} <button class="b sm" id="dView" type="button">Open ↗</button> <button class="b sm danger" id="dRmFile" type="button">Remove file</button> <span class="muted">— or choose a file below to replace it</span></div>` : ''}${!file ? `<input type="file" id="dFile"><div class="small" id="dDupWarn" style="color:var(--warn)"></div>` : `<div class="small">${esc(file.name)} · ${(file.size / 1024).toFixed(0)} KB</div>`}</label>
     </div>
     <datalist id="vendList">${vendors.map(v => `<option value="${esc(v)}">`).join('')}</datalist>
-    <div class="mfoot">${!isNew ? '<button class="b danger" id="dDel">Delete</button>' : ''}<span style="flex:1"></span>${rest.length ? '<button class="b" id="dSkip">Skip file</button>' : ''}<button class="b" data-close>Cancel</button><button class="b pri" id="dSave">${rest.length ? 'Save & next' : 'Save'}</button></div>`, { wide: true });
-  if (reviewing) reviewFooter(body, 'dDel', 'dSave');
+    <div class="mfoot">${!isNew ? '<button class="b danger" id="dDel">Delete</button>' : ''}<span style="flex:1"></span>${isNew ? `${rest.length ? '<button class="b" id="dSkip">Skip file</button>' : ''}<button class="b" data-close>Cancel</button><button class="b pri" id="dSave">${rest.length ? 'Save & next' : 'Save'}</button>` : reviewing ? reviewFootHTML(d) : '<button class="b pri" data-close>Close</button>'}</div>`, { wide: true });
   attachPreview(body, file || (d.file ? d : null));
-  $('#rvSkip', body)?.addEventListener('click', () => { UI.skipped.add(d.id); reviewNext(); });
-  const sel = new Set(d.linkedTxnIds || []);
   const fillStatus = () => {
     const t = $('#dT', body).value; if (t === 'po') return;
     $('#dS', body).innerHTML = DOC_STATUS[t].map(s => `<option ${d.status === s ? 'selected' : ''}>${s}</option>`).join('');
@@ -1746,79 +1856,105 @@ function editDoc(d, file, rest = [], prefill = null) {
     $('#itemsWrap', body).style.display = ['receipt', 'result', 'other'].includes(t) ? 'none' : '';
   };
   fillStatus();
-  $('#dT', body).onchange = () => {
-    if ($('#dT', body).value !== 'po') return fillStatus();
-    const items = readItems(body);
-    if (reviewing) return convertDocToPO(S.docs.find(x => x.id === d.id) || d, { vendor: $('#dV', body).value.trim(), number: $('#dN', body).value.trim(), date: $('#dD', body).value, amount: +$('#dA', body).value || 0, tags: parseTags($('#dTags', body).value), notes: $('#dDesc', body).value.trim(), items });
-    editPO(null, null, file, rest, { vendor: $('#dV', body).value.trim(), number: $('#dN', body).value.trim(), date: $('#dD', body).value, amount: +$('#dA', body).value || 0, tags: parseTags($('#dTags', body).value), notes: $('#dDesc', body).value.trim(), items });
-  };
   bindItems(body, s => { if (s > 0 && !$('#dA', body).value) { $('#dA', body).placeholder = s.toFixed(2); } });
-  let dirty = false; body.addEventListener('input', e => { if (!e.target.closest('.linkage')) dirty = true; }); body.addEventListener('change', e => { if (!e.target.closest('.linkage')) dirty = true; });
-  let navGo = null;
-  if (!isNew) linkagePanel($('#lkPanel', body), 'doc', d.id, { open: (k, x) => navGo ? navGo({ kind: k, rec: recOf(k, x) }) : openRecord(k, x), newPO: q => dirty ? saveDoc(() => editPO(null, recOf('doc', q.id))) : editPO(null, q), changed: live => { if (live && $('#dS', body) && live.status && live.status !== $('#dS', body).value && DOC_STATUS[$('#dT', body).value]?.includes(live.status)) $('#dS', body).value = live.status; } });
+  /* Read the form (synchronously) into plain values. */
+  const readForm = () => {
+    const items = readItems(body); const sub = items.reduce((s, i) => s + i.qty * i.price, 0);
+    return { type: $('#dT', body).value, vendor: $('#dV', body).value.trim(), number: $('#dN', body).value.trim(), date: $('#dD', body).value, amount: $('#dA', body).value === '' ? (sub ? +sub.toFixed(2) : '') : +$('#dA', body).value, dueDate: $('#dDue', body).value, status: $('#dS', body).value, tags: parseTags($('#dTags', body).value), description: $('#dDesc', body).value.trim(), items };
+  };
+  /* Write values (+ optional new file) to the record, keeping links/acks/file/review flag changed elsewhere meanwhile. */
+  const commitDoc = async (vals, f) => {
+    const live = S.docs.find(x => x.id === d.id);
+    if (!isNew && !live) return { warn: 'this document no longer exists' };
+    if (live) { d.linkedTxnIds = live.linkedTxnIds || []; d.poId = live.poId || ''; d.quoteId = live.quoteId || ''; for (const k of ['payAck', 'amtAck', 'file', 'fileName', 'needsReview']) { if (live[k] !== undefined) d[k] = live[k]; else delete d[k]; } }
+    if (vals.type === 'receipt' && d.linkedTxnIds?.length && vals.status === 'unreconciled') vals.status = 'reconciled';
+    if (vals.type === 'invoice' && d.linkedTxnIds?.length && vals.status === 'unpaid') vals.status = 'paid';
+    Object.assign(d, vals, { updatedAt: new Date().toISOString() });
+    if (!d.date && !d.needsReview) d.date = today();
+    if (f) {
+      const h = await fileHash(f);
+      if (d.file) await store.removeFile(d.file.path);
+      const up = await store.upload(`accounting/docs/${d.id}/${safeId(f.name)}`, f);
+      d.file = { path: up.path, url: up.url, contentType: f.type || '', size: f.size, ...(h ? { sha256: h } : {}) }; d.fileName = f.name;
+    }
+    await persist('docs', d);
+    if ($('#dS', body)?.isConnected && $('#dS', body).value !== d.status && DOC_STATUS[d.type]?.includes(d.status)) $('#dS', body).value = d.status;
+    return null;
+  };
   $('#dView', body)?.addEventListener('click', () => openFile(d));
   $('#dSkip', body)?.addEventListener('click', () => queueFiles(rest));
+
+  if (isNew) {   /* ---- new document: explicit Save; closing with changes asks first ---- */
+    guardNew(body, '#dSave');
+    $('#dT', body).onchange = () => {
+      if ($('#dT', body).value !== 'po') return fillStatus();
+      const v = readForm(); UI.form = null;
+      editPO(null, null, file, rest, { vendor: v.vendor, number: v.number, date: v.date, amount: +v.amount || 0, tags: v.tags, notes: v.description, items: v.items });
+    };
+    $('#dFile', body)?.addEventListener('change', async e => {
+      const f = e.target.files[0]; const w = $('#dDupWarn', body); w.textContent = ''; if (!f) return;
+      const ex = findDupFile(f.name, f.size, await fileHash(f), d.id);
+      if (ex) w.innerHTML = `⚠ This file is already attached to ${esc(dupWhere(ex))}. Saving will store a second copy. <a href="#" data-dupk="${ex.kind}" data-dupid="${ex.rec.id}">Show it</a>`;
+    });
+    $('#dSave', body).onclick = async () => {
+      const btn = $('#dSave', body); btn.disabled = true; btn.textContent = 'Saving…';
+      try { await commitDoc(readForm(), file || $('#dFile', body)?.files[0]); }
+      catch (e) { btn.disabled = false; btn.textContent = 'Save'; toast('Save failed: ' + e.message, 6000); DBG.err('document save failed', e); return; }
+      UI.form = null; toast('Saved ' + (DOC_TYPES[d.type] || 'document'));
+      if (rest.length) { render(); queueFiles(rest); } else { closeModal(); render(); }
+    };
+    return;
+  }
+
+  /* ---- existing document (also while reviewing an upload): every change saves itself ---- */
+  let redrawLk = null, lastType = d.type;
+  const as = autoSaver(body, () => { const vals = readForm(); return () => commitDoc(vals); }, { onSaved: () => {
+    if (lastType !== d.type) { lastType = d.type; redrawLk?.(); }
+    const t = $('#modal .mtitle'); if (t && body.isConnected) t.textContent = titleOf();
+  } });
+  $('#dT', body).onchange = async () => {
+    const t = $('#dT', body).value;
+    if (t !== 'po') { fillStatus(); return as.kick(true); }
+    const v = readForm(); await as.flush(); UI.form = null;
+    convertDocToPO(S.docs.find(x => x.id === d.id) || d, { vendor: v.vendor, number: v.number, date: v.date, amount: +v.amount || 0, tags: v.tags, notes: v.description, items: v.items });
+  };
+  redrawLk = linkagePanel($('#lkPanel', body), 'doc', d.id, { open: (k, x) => openRecord(k, x), newPO: q => editPO(null, recOf('doc', q.id) || q), changed: live => { if (live && $('#dS', body) && live.status && live.status !== $('#dS', body).value && DOC_STATUS[$('#dT', body).value]?.includes(live.status)) { $('#dS', body).value = live.status; d.status = live.status; } } });
   $('#dRmFile', body)?.addEventListener('click', async () => {
     if (!confirm(`Remove ${d.fileName || 'the file'} from this ${DOC_TYPES[d.type].toLowerCase()}? The file is deleted from storage; the entry and its details stay.`)) return;
-    await removeAttachment('doc', d.id); const r = S.docs.find(x => x.id === d.id); render(); if (r) editDoc(r);
+    await as.flush(); await removeAttachment('doc', d.id); render(); openRecord('doc', d.id);
   });
   $('#dFile', body)?.addEventListener('change', async e => {
     const f = e.target.files[0]; const w = $('#dDupWarn', body); w.textContent = ''; if (!f) return;
+    const attach = async () => { w.textContent = 'Uploading…'; await as.flush(); try { await commitDoc(readForm(), f); } catch (err) { w.textContent = 'Upload failed: ' + err.message; return; } toast('File attached'); render(); openRecord('doc', d.id); };
     const ex = findDupFile(f.name, f.size, await fileHash(f), d.id);
-    if (ex) w.innerHTML = `⚠ This file is already attached to ${esc(dupWhere(ex))}. Saving will store a second copy. <a href="#" data-dupk="${ex.kind}" data-dupid="${ex.rec.id}">Show it</a>`;
+    if (!ex) return attach();
+    w.innerHTML = `⚠ This file is already attached to ${esc(dupWhere(ex))}. <a href="#" data-dupk="${ex.kind}" data-dupid="${ex.rec.id}">Show it</a> · <a href="#" id="dAttachAnyway">Attach a second copy anyway</a>`;
+    $('#dAttachAnyway', w).onclick = ev => { ev.preventDefault(); attach(); };
   });
-  $('#dDel', body)?.addEventListener('click', async () => {
+  $('#dDel', body).addEventListener('click', async () => {
     if (!confirm('Delete this document' + (d.file ? ' and its file' : '') + '?')) return;
-    if (d.file) await store.removeFile(d.file.path); await store.del('docs', d.id); S.docs = S.docs.filter(x => x.id !== d.id); if (reviewing) return reviewNext(); closeModal(); render();
+    UI.form = null; const live = S.docs.find(x => x.id === d.id) || d;
+    if (live.file) await store.removeFile(live.file.path); await store.del('docs', d.id); S.docs = S.docs.filter(x => x.id !== d.id); if (reviewing) return reviewNext(); closeModal(); render();
   });
-  const saveDoc = async (after) => {
-    const btn = $('#dSave', body); btn.disabled = true; btn.textContent = 'Saving…';
-    try {
-      const items = readItems(body); const sub = items.reduce((s, i) => s + i.qty * i.price, 0);
-      const live = S.docs.find(x => x.id === d.id); if (live) { d.linkedTxnIds = live.linkedTxnIds || []; d.poId = live.poId || ''; d.quoteId = live.quoteId || ''; if (live.payAck) d.payAck = live.payAck; else delete d.payAck; if (live.amtAck) d.amtAck = live.amtAck; else delete d.amtAck; }
-      if ($('#dT', body).value === 'receipt' && d.linkedTxnIds?.length && $('#dS', body).value === 'unreconciled') $('#dS', body).value = 'reconciled';
-      if ($('#dT', body).value === 'invoice' && d.linkedTxnIds?.length && $('#dS', body).value === 'unpaid') $('#dS', body).value = 'paid';
-      Object.assign(d, { type: $('#dT', body).value, vendor: $('#dV', body).value.trim(), number: $('#dN', body).value.trim(), date: $('#dD', body).value, amount: $('#dA', body).value === '' ? +sub.toFixed(2) : +$('#dA', body).value, dueDate: $('#dDue', body).value, status: $('#dS', body).value, tags: parseTags($('#dTags', body).value), description: $('#dDesc', body).value.trim(), items, updatedAt: new Date().toISOString() });
-      if (!d.date) d.date = today();
-      delete d.needsReview;
-      const f = file || $('#dFile', body)?.files[0];
-      if (f) {
-        const h = await fileHash(f);
-        if (d.file) await store.removeFile(d.file.path);
-        const path = `accounting/docs/${d.id}/${safeId(f.name)}`;
-        const up = await store.upload(path, f);
-        d.file = { path: up.path, url: up.url, contentType: f.type || '', size: f.size, ...(h ? { sha256: h } : {}) }; d.fileName = f.name;
-      }
-      await persist('docs', d); toast('Saved ' + (DOC_TYPES[d.type] || 'document'));
-      dirty = false;
-      if (reviewing) return reviewNext();
-      if (after) { render(); return after(); }
-      if (rest.length) queueFiles(rest); else { closeModal(); render(); }
-      if (rest.length) render();
-    } catch (e) { if (reviewing) d.needsReview = true; btn.disabled = false; btn.textContent = 'Save'; toast('Save failed: ' + e.message, 6000); DBG.err('document save failed', e); return false; }
-  };
-  $('#dSave', body).onclick = () => saveDoc();
-  if (!isNew && !reviewing) navGo = attachNav(body, 'doc', d.id, () => dirty, saveDoc);
+  if (reviewing) bindReview(body, 'doc', d.id, as);
+  attachNav(body, 'doc', d.id, reviewing);
 }
 
 /* ======================= DOCUMENT EDITOR: navigation + linkage panel ======================= */
 const recOf = (kind, id) => (kind === 'po' ? S.pos : S.docs).find(x => x.id === id);
 function openRecord(kind, id) { const r = recOf(kind, id); if (!r) return toast('Not found'); kind === 'po' ? editPO(r) : editDoc(r); }
-/* Prev / Next follow the Documents list as currently filtered and sorted. */
-function navNeighbors(kind, id) {
-  const L = filteredAll(); const i = L.findIndex(x => x.kind === kind && x.rec.id === id);
+/* Prev / Next follow the Documents list as currently filtered and sorted (or the uploaded files waiting for review). */
+function navNeighbors(kind, id, reviewing) {
+  const L = reviewing ? pendingList() : filteredAll(); const i = L.findIndex(x => x.kind === kind && x.rec.id === id);
   return { i, n: L.length, prev: i > 0 ? L[i - 1] : null, next: i >= 0 && i < L.length - 1 ? L[i + 1] : null };
 }
-/* Adds ‹ Prev · n of N · Next › to the modal header; leaving a changed form saves it first. */
-function attachNav(body, kind, id, isDirty, save) {
-  const nb = navNeighbors(kind, id); const head = $('#modal .mhead');
-  const go = async target => {
-    if (!target) return;
-    if (isDirty()) { const ok = await save(() => openRecord(target.kind, target.rec.id)); if (ok === false) return; }
-    else openRecord(target.kind, target.rec.id);
-  };
+/* Adds ‹ Prev · n of N · Next › to the modal header. Edits are autosaved, so moving on keeps them. */
+function attachNav(body, kind, id, reviewing = false) {
+  const nb = navNeighbors(kind, id, reviewing); const head = $('#modal .mhead');
+  const go = target => { if (target) openRecord(target.kind, target.rec.id); };
   const nav = document.createElement('div'); nav.className = 'mnav';
-  nav.innerHTML = `<button class="b sm" data-nav="prev" ${nb.prev ? '' : 'disabled'} title="Previous document (Alt+←)">‹ Prev</button><span class="small muted">${nb.i >= 0 ? `${nb.i + 1} of ${nb.n}` : 'not in current list'}</span><button class="b sm" data-nav="next" ${nb.next ? '' : 'disabled'} title="Next document (Alt+→)">Next ›</button>`;
+  const what = reviewing ? 'file' : 'document';
+  nav.innerHTML = `<button class="b sm" data-nav="prev" ${nb.prev ? '' : 'disabled'} title="Previous ${what} (Alt+←)">‹ Prev</button><span class="small muted">${nb.i >= 0 ? `${reviewing ? 'upload ' : ''}${nb.i + 1} of ${nb.n}` : 'not in current list'}</span><button class="b sm" data-nav="next" ${nb.next ? '' : 'disabled'} title="Next ${what} (Alt+→)">Next ›</button>`;
   head.insertBefore(nav, $('.x', head));
   nav.onclick = e => { const b = e.target.closest('[data-nav]'); if (b) go(nb[b.dataset.nav]); };
   UI.navGo = dir => go(nb[dir]);
@@ -1922,7 +2058,7 @@ function linkagePanel(host, kind, id, hooks = {}) {
       return `<div class="lkSupport"><div class="lkHead">📎 Supporting documents for quote ${esc(q0.number || '')} <span class="muted">(${att.length})</span></div>
         <div class="lkSupRow">${['proposal', 'result', 'other'].map(t => `<div class="lkCol" data-step="${t}"><div class="lkHead">${DOC_TYPES[t]}s</div>${att.filter(d => d.type === t).map(d => item('doc', d, 'attach')).join('') || '<div class="small muted">none</div>'}<label class="lkUp" title="Add a ${DOC_TYPES[t].toLowerCase()} from a file — linked to this quote and marked needs review">📎 Drop ${t === 'other' ? 'a document' : 'a ' + DOC_TYPES[t].toLowerCase()} or <u>choose</u><input type="file" multiple hidden accept=".pdf,image/*,.doc,.docx,.xls,.xlsx,.csv,.txt,.eml,.msg,.heic"></label></div>`).join('')}</div>
         ${opts.length ? sel('attach', opts) : ''}</div>`; })() : '';
-    host.innerHTML = r.needsReview ? '' : `<div class="lkTitle">Linkage <span class="small muted">— ★ = likely match. Changes save immediately.</span></div><div class="lkRow">${cols.map(col).join('<div class="lkArrow">›</div>')}</div>${totals}${support}`;
+    host.innerHTML = `<div class="lkTitle">Linkage <span class="small muted">— ★ = likely match. Changes save immediately.</span></div><div class="lkRow">${cols.map(col).join('<div class="lkArrow">›</div>')}</div>${totals}${support}`;
   };
   const after = async msg => { if (msg) toast(msg); derive(); draw(); hooks.changed?.(recOf(kind, id)); render(); };
   host.addEventListener('click', async e => {
@@ -2062,9 +2198,10 @@ function editPO(p, quote, file = null, rest = [], prefill = null) {
   } else p = structuredClone(p);
   const vendors = [...new Set([...S.docs.map(x => x.vendor), ...S.pos.map(x => x.vendor)].filter(Boolean))];
   const quotes = S.docs.filter(d => d.type === 'quote');
-  const body = modal(reviewing ? reviewTitle(p) : (file ? 'Existing PO — ' + file.name : isNew ? 'New purchase order' : 'Purchase order ' + p.number) + (rest.length ? ` (${rest.length} more queued)` : ''), `
+  const body = modal((file && isNew ? 'Existing PO — ' + file.name : isNew ? 'New purchase order' : 'Purchase order ' + (p.number || '')) + (rest.length ? ` (${rest.length} more queued)` : ''), `
+    ${reviewing ? reviewBarHTML(p) : ''}
     ${isNew ? '' : '<div class="linkage" id="lkPanel"></div>'}
-    ${(file && isNew) || reviewing ? `<div class="toolbar" style="margin-bottom:8px"><label class="small" style="display:flex;gap:8px;align-items:center;color:var(--text-secondary)">Document type <select id="pType"><option value="po" selected>Purchase order</option><option value="quote">Quote</option><option value="invoice">Invoice</option><option value="receipt">Receipt</option><option value="other">Other</option></select></label><span class="small muted">Fill in the details from this PO. Line items are optional — if you skip them, enter the PO total.</span></div>` : ''}
+    ${(file && isNew) || reviewing ? `<div class="toolbar" style="margin-bottom:8px"><label class="small" style="display:flex;gap:8px;align-items:center;color:var(--text-secondary)">Document type <select id="pType" data-noauto><option value="po" selected>Purchase order</option><option value="quote">Quote</option><option value="invoice">Invoice</option><option value="receipt">Receipt</option><option value="proposal">Proposal</option><option value="result">Result</option><option value="other">Other</option></select></label><span class="small muted">Fill in the details from this PO. Line items are optional — if you skip them, enter the PO total.</span></div>` : ''}
     <div class="form">
       <label>PO number<input id="pN" value="${esc(p.number)}"></label>
       <label>Date<input type="date" id="pD" value="${p.date}"></label>
@@ -2085,59 +2222,81 @@ function editPO(p, quote, file = null, rest = [], prefill = null) {
       <label class="full">PO document ${p.file ? `<div class="small">${esc(p.fileName)} <button class="b sm" id="pView" type="button">Open ↗</button> <button class="b sm danger" id="pRmFile" type="button">Remove file</button> <span class="muted">— or choose a file below to replace it</span></div>` : ''}${file ? `<div class="small">${esc(file.name)} · ${(file.size / 1024).toFixed(0)} KB</div>` : `<input type="file" id="pFile" accept=".pdf,image/*,.doc,.docx,.xls,.xlsx"><div class="small" id="pDupWarn" style="color:var(--warn)"></div>`}</label>
     </div>
     <datalist id="poVendList">${vendors.map(v => `<option value="${esc(v)}">`).join('')}</datalist>
-    <div class="mfoot">${!isNew ? '<button class="b danger" id="pDelBtn">Delete</button>' : ''}<span style="flex:1"></span>${rest.length ? '<button class="b" id="pSkip">Skip file</button>' : ''}<button class="b" data-close>Cancel</button>${file || p.imported ? `<button class="b pri" id="pSave">${rest.length ? 'Save &amp; next' : 'Save'}</button>` : '<button class="b" id="pSave">Save</button><button class="b pri" id="pSavePdf">Save &amp; download PDF</button>'}</div>`, { wide: true });
-  if (reviewing) reviewFooter(body, 'pDelBtn', 'pSave');
+    <div class="mfoot">${!isNew ? '<button class="b danger" id="pDelBtn">Delete</button>' : ''}<span style="flex:1"></span>${isNew ? `${rest.length ? '<button class="b" id="pSkip">Skip file</button>' : ''}<button class="b" data-close>Cancel</button>${file ? `<button class="b pri" id="pSave">${rest.length ? 'Save &amp; next' : 'Save'}</button>` : '<button class="b" id="pSave">Save</button><button class="b pri" id="pSavePdf">Save &amp; download PDF</button>'}` : reviewing ? reviewFootHTML(p) : `${p.imported ? '' : '<button class="b" id="pPdfOnly" type="button">Download PDF</button>'}<button class="b pri" data-close>Close</button>`}</div>`, { wide: true });
   attachPreview(body, file || (p.file ? p : null));
-  $('#rvSkip', body)?.addEventListener('click', () => { UI.skipped.add(p.id); reviewNext(); });
-  $('#pType', body)?.addEventListener('change', e => {
+  $('#pType', body)?.addEventListener('change', async e => {
     const items = readItems(body); const t = poTotals({ items, taxRate: $('#pTax', body).value, shipping: $('#pShip', body).value, totalOverride: $('#pOver', body).value }).total;
+    if (reviewing) { await UI.form?.flush?.(); UI.form = null; }
+    else UI.form = null;
     if (reviewing) return convertPOToDoc(S.pos.find(x => x.id === p.id) || p, { type: e.target.value, vendor: $('#pV', body).value.trim(), number: $('#pN', body).value.trim(), date: $('#pD', body).value, amount: t ? +t.toFixed(2) : '', tags: parseTags($('#pTags', body).value), description: $('#pNotes', body).value.trim(), items });
     editDoc(null, file, rest, { type: e.target.value, vendor: $('#pV', body).value.trim(), number: $('#pN', body).value.trim(), date: $('#pD', body).value, amount: t ? +t.toFixed(2) : '', tags: parseTags($('#pTags', body).value), description: $('#pNotes', body).value.trim(), items });
   });
   const tot = () => { const t = poTotals({ items: readItems(body), taxRate: $('#pTax', body).value, shipping: $('#pShip', body).value, totalOverride: $('#pOver', body).value }); $('#pTot', body).textContent = money(t.total); };
   bindItems(body, tot); body.addEventListener('input', tot); tot();
-  let dirty = false; body.addEventListener('input', e => { if (!e.target.closest('.linkage')) dirty = true; }); body.addEventListener('change', e => { if (!e.target.closest('.linkage')) dirty = true; });
-  let navGo = null;
-  if (!isNew) linkagePanel($('#lkPanel', body), 'po', p.id, { open: (k, x) => navGo ? navGo({ kind: k, rec: recOf(k, x) }) : openRecord(k, x) });
-  const collect = () => Object.assign(p, { number: $('#pN', body).value.trim(), date: $('#pD', body).value, status: $('#pS', body).value, vendor: $('#pV', body).value.trim(), vendorContact: $('#pVC', body).value.trim(), terms: $('#pT', body).value.trim(), deliveryDate: $('#pDel', body).value, vendorAddress: $('#pVA', body).value.trim(), shipTo: $('#pST', body).value.trim(), items: readItems(body), taxRate: +$('#pTax', body).value || 0, shipping: +$('#pShip', body).value || 0, tags: parseTags($('#pTags', body).value), notes: $('#pNotes', body).value.trim(), totalOverride: +$('#pOver', body).value || 0, updatedAt: new Date().toISOString() });
-  const save = async (pdf, after) => {
-    collect();
-    const live = S.pos.find(x => x.id === p.id); if (live) { p.linkedTxnIds = live.linkedTxnIds || []; p.quoteId = live.quoteId || ''; p.quoteRef = live.quoteRef || ''; if (live.payAck) p.payAck = live.payAck; else delete p.payAck; if (live.amtAck) p.amtAck = live.amtAck; else delete p.amtAck; }
-    if (!p.number) { toast('Enter the PO number'); return false; }
-    if (S.pos.some(x => x.number === p.number && x.id !== p.id)) { toast('That PO number is already used'); return false; }
-    const btn = $('#pSave', body); btn.disabled = true; btn.textContent = 'Saving…';
-    if (!p.date) p.date = today(); delete p.needsReview;
-    try {
-      const f = file || $('#pFile', body)?.files[0];
-      if (f) {
-        const h = await fileHash(f);
-        if (p.file) await store.removeFile(p.file.path);
-        const up = await store.upload(`accounting/pos/${p.id}/${safeId(f.name)}`, f);
-        p.file = { path: up.path, url: up.url, contentType: f.type || '', size: f.size, ...(h ? { sha256: h } : {}) }; p.fileName = f.name;
-      }
-      await persist('pos', p);
-    } catch (e) { if (reviewing) p.needsReview = true; btn.disabled = false; btn.textContent = 'Save'; DBG.err('PO save failed', e); toast('Save failed: ' + (e.code || e.message), 6000); return false; }
-    const q = S.docs.find(d => d.id === p.quoteId); if (q && q.status === 'open' && p.status !== 'draft' && p.status !== 'cancelled') { q.status = 'accepted'; await persist('docs', q); }
-    toast('Saved ' + p.number); dirty = false;
-    if (reviewing) return reviewNext();
-    if (after) { render(); return after(); }
-    if (rest.length) { render(); queuePOFiles(rest); return; }
-    closeModal(); render(); if (pdf) poPDF(p);
+  const collect = () => ({ number: $('#pN', body).value.trim(), date: $('#pD', body).value, status: $('#pS', body).value, vendor: $('#pV', body).value.trim(), vendorContact: $('#pVC', body).value.trim(), terms: $('#pT', body).value.trim(), deliveryDate: $('#pDel', body).value, vendorAddress: $('#pVA', body).value.trim(), shipTo: $('#pST', body).value.trim(), items: readItems(body), taxRate: +$('#pTax', body).value || 0, shipping: +$('#pShip', body).value || 0, tags: parseTags($('#pTags', body).value), notes: $('#pNotes', body).value.trim(), totalOverride: +$('#pOver', body).value || 0, updatedAt: new Date().toISOString() });
+  /* Write values (+ optional file) to the PO, keeping links/acks/file/review flag changed elsewhere. A missing or duplicate PO number is not saved (the rest is). */
+  const commitPO = async (vals, f) => {
+    const live = S.pos.find(x => x.id === p.id);
+    if (!isNew && !live) return { warn: 'this PO no longer exists' };
+    if (live) { p.linkedTxnIds = live.linkedTxnIds || []; p.quoteId = live.quoteId || ''; p.quoteRef = live.quoteRef || ''; for (const k of ['payAck', 'amtAck', 'file', 'fileName', 'needsReview']) { if (live[k] !== undefined) p[k] = live[k]; else delete p[k]; } }
+    let warn = '';
+    if (!vals.number) { warn = 'Enter the PO number — everything else is saved'; vals.number = live?.number || ''; }
+    else if (S.pos.some(x => x.number === vals.number && x.id !== p.id)) { warn = `PO number ${vals.number} is already used — kept ${live?.number || 'the old number'}`; vals.number = live?.number || ''; }
+    Object.assign(p, vals); if (!p.date && !p.needsReview) p.date = today();
+    if (f) {
+      const h = await fileHash(f);
+      if (p.file) await store.removeFile(p.file.path);
+      const up = await store.upload(`accounting/pos/${p.id}/${safeId(f.name)}`, f);
+      p.file = { path: up.path, url: up.url, contentType: f.type || '', size: f.size, ...(h ? { sha256: h } : {}) }; p.fileName = f.name;
+    }
+    await persist('pos', p);
+    const q = S.docs.find(d => d.id === p.quoteId); if (q && q.status === 'open' && p.status !== 'draft' && p.status !== 'cancelled' && !p.needsReview) { q.status = 'accepted'; await persist('docs', q); }
+    return warn ? { warn } : null;
   };
-  $('#pSave', body).onclick = () => save(false); $('#pSavePdf', body)?.addEventListener('click', () => save(true));
-  if (!isNew && !reviewing) navGo = attachNav(body, 'po', p.id, () => dirty, after => save(false, after));
-  $('#pSkip', body)?.addEventListener('click', () => queuePOFiles(rest));
   $('#pView', body)?.addEventListener('click', () => openFile(p));
+  $('#pSkip', body)?.addEventListener('click', () => queuePOFiles(rest));
+
+  if (isNew) {   /* ---- new PO: explicit Save; closing with changes asks first ---- */
+    guardNew(body, '#pSave');
+    $('#pFile', body)?.addEventListener('change', async e => {
+      const f = e.target.files[0]; const w = $('#pDupWarn', body); w.textContent = ''; if (!f) return;
+      const ex = findDupFile(f.name, f.size, await fileHash(f), p.id);
+      if (ex) w.innerHTML = `⚠ This file is already attached to ${esc(dupWhere(ex))}. Saving will store a second copy. <a href="#" data-dupk="${ex.kind}" data-dupid="${ex.rec.id}">Show it</a>`;
+    });
+    const save = async pdf => {
+      const vals = collect();
+      if (!vals.number) { toast('Enter the PO number'); return; }
+      if (S.pos.some(x => x.number === vals.number && x.id !== p.id)) { toast('That PO number is already used'); return; }
+      const btn = $('#pSave', body); btn.disabled = true; btn.textContent = 'Saving…';
+      try { await commitPO(vals, file || $('#pFile', body)?.files[0]); }
+      catch (e) { btn.disabled = false; btn.textContent = 'Save'; DBG.err('PO save failed', e); toast('Save failed: ' + (e.code || e.message), 6000); return; }
+      UI.form = null; toast('Saved ' + p.number);
+      if (rest.length) { render(); queuePOFiles(rest); return; }
+      closeModal(); render(); if (pdf) poPDF(p);
+    };
+    $('#pSave', body).onclick = () => save(false); $('#pSavePdf', body)?.addEventListener('click', () => save(true));
+    return;
+  }
+
+  /* ---- existing PO (also while reviewing an upload): every change saves itself ---- */
+  const as = autoSaver(body, () => { const vals = collect(); return () => commitPO(vals); }, { onSaved: () => { const t = $('#modal .mtitle'); if (t && body.isConnected) t.textContent = 'Purchase order ' + (p.number || ''); } });
+  linkagePanel($('#lkPanel', body), 'po', p.id, { open: (k, x) => openRecord(k, x) });
+  $('#pPdfOnly', body)?.addEventListener('click', async () => { await as.flush(); poPDF(S.pos.find(x => x.id === p.id) || p); });
   $('#pRmFile', body)?.addEventListener('click', async () => {
     if (!confirm(`Remove ${p.fileName || 'the file'} from ${p.number || 'this PO'}? The file is deleted from storage; the PO and its details stay.`)) return;
-    await removeAttachment('po', p.id); const r = S.pos.find(x => x.id === p.id); render(); if (r) editPO(r);
+    await as.flush(); await removeAttachment('po', p.id); render(); openRecord('po', p.id);
   });
   $('#pFile', body)?.addEventListener('change', async e => {
     const f = e.target.files[0]; const w = $('#pDupWarn', body); w.textContent = ''; if (!f) return;
+    const attach = async () => { w.textContent = 'Uploading…'; await as.flush(); try { await commitPO(collect(), f); } catch (err) { w.textContent = 'Upload failed: ' + err.message; return; } toast('File attached'); render(); openRecord('po', p.id); };
     const ex = findDupFile(f.name, f.size, await fileHash(f), p.id);
-    if (ex) w.innerHTML = `⚠ This file is already attached to ${esc(dupWhere(ex))}. Saving will store a second copy. <a href="#" data-dupk="${ex.kind}" data-dupid="${ex.rec.id}">Show it</a>`;
+    if (!ex) return attach();
+    w.innerHTML = `⚠ This file is already attached to ${esc(dupWhere(ex))}. <a href="#" data-dupk="${ex.kind}" data-dupid="${ex.rec.id}">Show it</a> · <a href="#" id="pAttachAnyway">Attach a second copy anyway</a>`;
+    $('#pAttachAnyway', w).onclick = ev => { ev.preventDefault(); attach(); };
   });
-  $('#pDelBtn', body)?.addEventListener('click', async () => { if (!confirm('Delete ' + p.number + (p.file ? ' and its file' : '') + '?')) return; if (p.file) await store.removeFile(p.file.path); await store.del('pos', p.id); S.pos = S.pos.filter(x => x.id !== p.id); if (reviewing) return reviewNext(); closeModal(); render(); });
+  $('#pDelBtn', body).addEventListener('click', async () => { if (!confirm('Delete ' + (p.number || 'this PO') + (p.file ? ' and its file' : '') + '?')) return; UI.form = null; const live = S.pos.find(x => x.id === p.id) || p; if (live.file) await store.removeFile(live.file.path); await store.del('pos', p.id); S.pos = S.pos.filter(x => x.id !== p.id); if (reviewing) return reviewNext(); closeModal(); render(); });
+  if (reviewing) bindReview(body, 'po', p.id, as);
+  attachNav(body, 'po', p.id, reviewing);
 }
 function poPDF(p) {
   if (!window.jspdf) { toast('PDF library did not load'); return; }
