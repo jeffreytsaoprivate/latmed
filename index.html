@@ -1575,7 +1575,7 @@ function vDocs(root) {
   <div class="card"><h3>Upload documents</h3><div class="sub">Drop any mix of quotes, invoices, receipts and purchase orders — PDF, images, Word/Excel. Files are saved right away and marked <b>needs review</b>; then each opens with a preview so you can confirm its type and fill in details. Stop whenever you like — the rest stay highlighted. Files go to ${store.kind === 'firebase' ? 'Firebase Storage' : 'this browser'}.</div>
     <div class="drop" id="drop">Drop files here or <u>click to choose</u><input type="file" id="fileIn" multiple hidden accept=".pdf,image/*,.doc,.docx,.xls,.xlsx,.csv,.txt,.eml,.msg,.heic"></div>
     <div class="toolbar" style="margin:10px 0 0">
-      <select id="newNoFile"><option value="">＋ New without a file…</option><option value="quote">Quote</option><option value="invoice">Invoice</option><option value="receipt">Receipt</option><option value="po">Purchase order (blank)</option></select>
+      <select id="newNoFile"><option value="">＋ New without a file…</option><option value="quote">Quote</option><option value="invoice">Invoice</option><option value="receipt">Receipt</option><option value="proposal">Proposal</option><option value="result">Result</option><option value="other">Other</option><option value="po">Purchase order (blank)</option></select>
       <select id="fromQuote"><option value="">Generate PO from quote…</option>${quotes.map(q => `<option value="${q.id}">${esc(q.vendor)} · ${esc(q.number || '')} · ${money(q.amount)}</option>`).join('')}</select>
       ${S.pos.length && !S.settings.company ? `<span class="small muted">Add your company name/address in <a href="#settings">Settings</a> so it prints on POs.</span>` : ''}
     </div>
@@ -2009,11 +2009,17 @@ function linkagePanel(host, kind, id, hooks = {}) {
     const item = (k, x, step) => `<div class="lkItem"><span><b>${k === 'po' ? 'PO' : DOC_TYPES[x.type]}</b> ${esc(x.number || '')} · ${esc(x.vendor || x.fileName || '')}<br><span class="small muted">${fmtDate(x.date)} · ${money(k === 'po' ? poTotals(x).total : x.amount)}${x.status ? ' · ' + esc(x.status) : ''}</span></span>
       <span class="lkBtns"><button type="button" class="b sm" data-open="${k}:${x.id}" title="Open this document">Open</button><button type="button" class="b sm danger" data-unlink="${step}:${x.id}" title="Remove this link">✕</button></span></div>`;
     const opt = o => `<option value="${o.id}">${o.score >= 50 ? '★ ' : ''}${esc(o.text)}${o.taken ? ' — ' + esc(o.taken) : ''}</option>`;
-    const sel = (step, opts, extra = '') => { const av = opts.filter(o => !o.taken), tk = opts.filter(o => o.taken);
-      return `<select class="lkAdd" data-add="${step}"><option value="">＋ Link ${{ paid: 'a payment', po: 'a PO', invoice: 'an invoice', quote: 'a quote', attach: 'an existing proposal, result or other document' }[step]}…</option>${extra}${av.map(opt).join('')}${tk.length ? `<optgroup label="Linked elsewhere — choosing one moves it here">${tk.map(opt).join('')}</optgroup>` : ''}</select>`; };
-    const docOpt = (d, ref) => ({ id: d.id, score: relScore(ref, d), text: `${d.number || '—'} · ${d.vendor || d.fileName || ''} · ${money(d.amount)} · ${fmtDate(d.date)}` });
-    const poOpt = (p, ref) => ({ id: p.id, score: relScore(ref, p), text: `${p.number || '—'} · ${p.vendor || ''} · ${money(poTotals(p).total)} · ${fmtDate(p.date)}` });
-    const rank = L => L.sort((a, b) => b.score - a.score).slice(0, 60);
+    /* Recommended (likely matches, best first) → everything else newest first → linked elsewhere, newest first. */
+    const byDate = (a, b) => (b.date || '').localeCompare(a.date || '') || b.score - a.score;
+    const sel = (step, opts, extra = '') => {
+      const av = opts.filter(o => !o.taken), tk = opts.filter(o => o.taken).sort(byDate).slice(0, 60);
+      const rec = av.filter(o => o.score >= 50).sort((a, b) => b.score - a.score || byDate(a, b)).slice(0, 15);
+      const rest = av.filter(o => !rec.includes(o)).sort(byDate).slice(0, 120);
+      const grp = (label, L) => L.length ? `<optgroup label="${label}">${L.map(opt).join('')}</optgroup>` : '';
+      return `<select class="lkAdd" data-add="${step}"><option value="">＋ Link ${{ paid: 'a payment', po: 'a PO', invoice: 'an invoice', quote: 'a quote', attach: 'an existing proposal, result or other document' }[step]}…</option>${extra}${grp('★ Recommended', rec)}${grp(rec.length ? 'Others — newest first' : 'Newest first', rest)}${grp('Linked elsewhere — choosing one moves it here', tk)}</select>`; };
+    const docOpt = (d, ref) => ({ id: d.id, date: d.date || '', score: relScore(ref, d), text: `${d.number || '—'} · ${d.vendor || d.fileName || ''} · ${money(d.amount)} · ${fmtDate(d.date)}` });
+    const poOpt = (p, ref) => ({ id: p.id, date: p.date || '', score: relScore(ref, p), text: `${p.number || '—'} · ${p.vendor || ''} · ${money(poTotals(p).total)} · ${fmtDate(p.date)}` });
+    const rank = L => L;   // ordering is done in sel()
     const col = step => {
       if (step === 'self' || step === myType) {
         const sib = myType === 'invoice' ? c.invs.filter(i => i.id !== r.id) : [];
@@ -2042,7 +2048,7 @@ function linkagePanel(host, kind, id, hooks = {}) {
         inner = P.pays.map(p => `<div class="lkItem" data-paytx="${p.t.id}"><span>${fmtDate(p.t.date)} · ${esc(p.t.description)}<br><span class="small muted">${money(p.t.amount)} · ${esc(acctName(p.t.accountId))} · on ${p.on.map(o => esc(holderLabel(o))).join(', ')}${isStale(p.t) ? ' · <span style="color:var(--crit)">⚑ not in statement</span>' : ''}</span>${(docsByTxn[p.t.id] || []).filter(l => l.type === 'receipt').map(l => `<br><a href="#" class="small" data-open="doc:${l.id}">📎 ${esc(l.rec.needsReview ? 'receipt (needs review)' : 'receipt ' + (l.number || l.vendor || ''))}</a>`).join('')}</span>
             <span class="lkBtns">${inv1 && !p.on.some(o => o.rec.id === inv1.id) ? `<button type="button" class="b sm" data-move="${p.t.id}" title="Attach to the invoice instead">→ Invoice</button>` : ''}<button type="button" class="b sm danger" data-unpay="${p.t.id}" title="Unlink this payment">✕</button></span></div>`).join('');
         const tgt = c.invs[0] ? linkItem('doc', c.invs[0]) : c.pos[0] ? linkItem('po', c.pos[0]) : linkItem(kind === 'po' ? 'po' : 'doc', r);
-        const txo = S.txns.filter(t => t.cls !== 'transfer' && t.cls !== 'bank' && !P.pays.some(p => p.t.id === t.id)).map(t => ({ id: t.id, score: matchScore(t, tgt).score, text: `${fmtDate(t.date)} · ${t.description} · ${money(t.amount)}` }));
+        const txo = S.txns.filter(t => t.cls !== 'transfer' && t.cls !== 'bank' && !P.pays.some(p => p.t.id === t.id)).map(t => ({ id: t.id, date: t.date, score: matchScore(t, tgt).score, text: `${fmtDate(t.date)} · ${t.description} · ${money(t.amount)}` }));
         inner += sel('paid', rank(txo));
       }
       const up = `<label class="lkUp" title="${step === 'paid' ? 'Add a payment confirmation (saved as a receipt and attached to the payment)' : 'Add a new ' + label[step].toLowerCase() + ' from a file — it is linked here and marked needs review'}">📎 ${step === 'paid' ? 'Drop a payment confirmation' : 'Drop a file to add'} or <u>choose</u><input type="file" multiple hidden accept=".pdf,image/*,.doc,.docx,.xls,.xlsx,.eml,.msg,.heic"></label>`;
